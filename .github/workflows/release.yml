@@ -1,0 +1,76 @@
+name: Build Windows release
+on:
+  push:
+    branches: ['release/v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read project version
+        id: version
+        shell: pwsh
+        run: |
+          $project = Get-Content MuteActiveWindowC.pro -Raw
+          if ($project -notmatch '(?m)^VERSION\s*=\s*(\d+\.\d+\.\d+)\s*$') { throw 'Missing project version' }
+          $tag = "v$($Matches[1])"
+          if ($env:GITHUB_REF_NAME -like 'release/*' -and $env:GITHUB_REF_NAME -ne "release/$tag") { throw 'Release branch and project version differ' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+      - name: Compile and deploy
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          mkdir build
+          cd build
+          qmake ..\MuteActiveWindowC.pro "CONFIG+=release" -after "QMAKE_POST_LINK=" || exit /b 1
+          nmake release || exit /b 1
+          mkdir package
+          copy release\MuteActiveWindowC.exe package\ || exit /b 1
+          windeployqt --release --compiler-runtime --dir package package\MuteActiveWindowC.exe || exit /b 1
+          copy ..\LICENSE package\ || exit /b 1
+      - name: Verify and archive
+        shell: pwsh
+        run: |
+          foreach ($file in 'MuteActiveWindowC.exe','Qt6Core.dll','Qt6Widgets.dll','Qt6Gui.dll','Qt6Network.dll','platforms/qwindows.dll') {
+            if (!(Test-Path "build/package/$file")) { throw "Missing $file" }
+          }
+          Compress-Archive build/package/* "MuteActiveWindowC-${{ steps.version.outputs.tag }}-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: MuteActiveWindowC-*-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          gh release create "$TAG" "MuteActiveWindowC-$TAG-windows-x64.zip" --draft --target "$GITHUB_SHA" --title "MuteActiveWindowC $TAG" --notes "Extract the Windows x64 ZIP and run MuteActiveWindowC.exe."
