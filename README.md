@@ -21,12 +21,12 @@ A C++ and Qt rewrite of the AutoHotkey-based [MuteActiveWindow](https://github.c
 
 ## Download
 
-Download the latest release from the [Releases](https://github.com/tfourj/MuteActiveWindowC/releases) page.
+Build this fork from source for the `RegisterHotKey` implementation. The [upstream releases](https://github.com/tfourj/MuteActiveWindowC/releases) contain the original application.
 
 ## Quick Start
 
-1. **Download and run** the application
-2. **Set your hotkey** in the "Hotkey Settings" tab (e.g., Ctrl+F1, Alt+M, LAlt+M)
+1. **Build and run** the application using the compilation steps below
+2. **Set your hotkey** in the "Hotkey Settings" tab (e.g., Ctrl+F1, Alt+M)
 3. **Configure settings** in the "Settings" tab:
    - Enable/disable dark mode
    - Set startup behavior
@@ -48,8 +48,9 @@ Download the latest release from the [Releases](https://github.com/tfourj/MuteAc
 ## Settings
 
 #### Hotkey Settings
-- **Hotkey**: Set your preferred hook-based hotkey combination
-- **Side-specific Alt**: Use `LAlt`/`LeftAlt` or `RAlt`/`RightAlt` for left/right Alt only
+- **Hotkey**: Choose a global Windows shortcut for muting. Volume up, volume down, and administrator restart can each have their own shortcut.
+- **Supported shortcuts**: Use one letter, digit, function key, or named key, optionally with Ctrl, Alt, Shift, or Win. Windows reserves F12. Registered shortcuts are consumed system-wide while the app runs.
+- **Upgrading**: Change saved left/right Alt shortcuts (such as `LAlt+M`) to `Alt+M` to accept either Alt key, or choose a different combination. Add a primary key to any modifier-only shortcut. The app reports unavailable shortcuts at startup.
 - **PID-based muting**: Enable for precise window targeting
 
 #### Device Management
@@ -79,7 +80,7 @@ Download the latest release from the [Releases](https://github.com/tfourj/MuteAc
 
 1. **Clone the repository**:
    ```bash
-   git clone https://github.com/tfourj/MuteActiveWindowC.git
+   git clone https://github.com/zizhengwu/MuteActiveWindowC.git
    cd MuteActiveWindowC
    ```
 

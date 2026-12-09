@@ -43,7 +43,6 @@
 #include <algorithm>
 #include <shellapi.h>
 #include "update_manager.h"
-#include "keyboard_hook.h"
 #include "volume_osd.h"
 
 static const QString VERSION = QString(APP_VERSION);
@@ -148,12 +147,6 @@ MainWindow::MainWindow(QWidget *parent)
         ui->adminRestartHotkeyEdit->setEnabled(enabled);
     });
     
-    // Connect keyboard hook signals
-    connect(&KeyboardHook::instance(), &KeyboardHook::hotkeyTriggered, this, &MainWindow::onHotkeyTriggered);
-    connect(&KeyboardHook::instance(), &KeyboardHook::volumeUpTriggered, this, &MainWindow::onVolumeUpTriggered);
-    connect(&KeyboardHook::instance(), &KeyboardHook::volumeDownTriggered, this, &MainWindow::onVolumeDownTriggered);
-    connect(&KeyboardHook::instance(), &KeyboardHook::adminRestartTriggered, this, &MainWindow::onAdminRestartTriggered);
-    
     // Connect volume control checkboxes
     connect(ui->volumeControlEnabledCheck, &QCheckBox::toggled, this, &MainWindow::onVolumeControlEnabledChanged);
     connect(ui->volumeControlShowOSDCheck, &QCheckBox::toggled, this, &MainWindow::saveSettings);
@@ -195,9 +188,22 @@ MainWindow::MainWindow(QWidget *parent)
     // Update checker button is always visible - it will check online first, then fallback to configure.exe or GitHub
     ui->checkForUpdatesButton->setVisible(true);
     
-    Logger::log("Registering initial hotkey...");
-    registerHotkey();
-    
+    // An unavailable saved shortcut should not prevent the others from starting.
+    GlobalHotkeys::Bindings saved{{GlobalHotkeys::Mute, currentHotkey_}};
+    if (settingsManager_.getAdminRestartHotkeyEnabled()) {
+        saved.emplace(GlobalHotkeys::AdminRestart, adminRestartHotkey_);
+    }
+    if (settingsManager_.getVolumeControlEnabled()) {
+        saved.emplace(GlobalHotkeys::VolumeUp, volumeUpHotkey_);
+        saved.emplace(GlobalHotkeys::VolumeDown, volumeDownHotkey_);
+    }
+    QStringList errors;
+    for (const auto& binding : saved) {
+        const QString error = hotkeys_.update(reinterpret_cast<HWND>(winId()), {binding});
+        if (!error.isEmpty()) errors << error;
+    }
+    if (!errors.isEmpty()) QMessageBox::warning(this, "Inactive Hotkeys", errors.join("\n"));
+
     // Check if we should start minimized
     if (ui->startupMinimizedCheck->isChecked()) {
         // Don't show the window at all if startup minimized is enabled
@@ -224,7 +230,7 @@ MainWindow::~MainWindow() {
         clickDetectionInstance_ = nullptr;
     }
     cleanupClickDetection();
-    unregisterHotkey();
+    hotkeys_.clear(reinterpret_cast<HWND>(winId()));
     
     // Clean up system tray
     if (trayIcon_) {
@@ -243,10 +249,6 @@ void MainWindow::loadSettings() {
     
     // Load hotkey
     currentHotkey_ = settingsManager_.getHotkey();
-    const KeyboardHook::HotkeyData mainHotkeyData = KeyboardHook::parseHotkey(currentHotkey_);
-    if (mainHotkeyData.isValid) {
-        currentHotkey_ = mainHotkeyData.normalizedText;
-    }
     ui->hotkeyEdit->setText(currentHotkey_);
     Logger::log(QString("Loaded hotkey from settings: '%1'").arg(currentHotkey_));
     
@@ -317,26 +319,14 @@ void MainWindow::loadSettings() {
     }
     
     volumeUpHotkey_ = settingsManager_.getVolumeUpHotkey();
-    const KeyboardHook::HotkeyData volumeUpData = KeyboardHook::parseHotkey(volumeUpHotkey_);
-    if (volumeUpData.isValid) {
-        volumeUpHotkey_ = volumeUpData.normalizedText;
-    }
     ui->volumeUpHotkeyEdit->setText(volumeUpHotkey_);
     Logger::log(QString("Loaded volume up hotkey: '%1'").arg(volumeUpHotkey_));
 
     volumeDownHotkey_ = settingsManager_.getVolumeDownHotkey();
-    const KeyboardHook::HotkeyData volumeDownData = KeyboardHook::parseHotkey(volumeDownHotkey_);
-    if (volumeDownData.isValid) {
-        volumeDownHotkey_ = volumeDownData.normalizedText;
-    }
     ui->volumeDownHotkeyEdit->setText(volumeDownHotkey_);
     Logger::log(QString("Loaded volume down hotkey: '%1'").arg(volumeDownHotkey_));
 
     adminRestartHotkey_ = settingsManager_.getAdminRestartHotkey();
-    const KeyboardHook::HotkeyData adminRestartData = KeyboardHook::parseHotkey(adminRestartHotkey_);
-    if (adminRestartData.isValid) {
-        adminRestartHotkey_ = adminRestartData.normalizedText;
-    }
     ui->adminRestartHotkeyEdit->setText(adminRestartHotkey_);
     Logger::log(QString("Loaded admin restart hotkey: '%1'").arg(adminRestartHotkey_));
     
@@ -387,9 +377,6 @@ void MainWindow::saveSettings() {
     settingsManager_.setUpdateCheckTimeoutEnabled(ui->updateCheckTimeoutCheckBox->isChecked());
     settingsManager_.setUpdateCheckTimeoutMinutes(ui->updateCheckTimeoutSpinBox->value());
     
-    // Save admin restart hotkey enabled setting
-    settingsManager_.setAdminRestartHotkeyEnabled(ui->adminRestartHotkeyEnabledCheck->isChecked());
-    
     // Save dark mode setting
     settingsManager_.setDarkMode(ui->darkModeCheck->isChecked());
     
@@ -409,43 +396,25 @@ void MainWindow::saveSettings() {
 
 void MainWindow::applySettings() {
     Logger::log("=== Applying Settings ===");
-    unregisterHotkey();
-    
-    const QString keyText = ui->hotkeyEdit->text().trimmed();
-    Logger::log(QString("Raw key text: '%1'").arg(keyText));
-
-    if (keyText.isEmpty()) {
-        Logger::log("No hotkey specified");
-        QMessageBox::warning(this, "Invalid Hotkey", "Please enter a valid hotkey.");
-        return;
-    }
-
-    if (!parseAndNormalizeHotkey(keyText, "hotkey", false, &currentHotkey_)) {
-        return;
-    }
-    settingsManager_.setHotkey(currentHotkey_);
-    ui->hotkeyEdit->setText(currentHotkey_);
-    Logger::log(QString("Saving normalized hotkey to settings: '%1'").arg(currentHotkey_));
-
+    const QString mute = ui->hotkeyEdit->text().trimmed();
     const bool adminRestartEnabled = ui->adminRestartHotkeyEnabledCheck->isChecked();
-    const QString adminRestartKeyText = ui->adminRestartHotkeyEdit->text().trimmed();
-    if (adminRestartEnabled && adminRestartKeyText.isEmpty()) {
-        Logger::log("Admin restart hotkey enabled but no hotkey specified");
-        QMessageBox::warning(this, "Invalid Hotkey", "Please enter a valid admin restart hotkey or disable the setting.");
+    const QString restart = adminRestartEnabled ? ui->adminRestartHotkeyEdit->text().trimmed() : QString();
+    if (mute.isEmpty() || (adminRestartEnabled && restart.isEmpty())) {
+        QMessageBox::warning(this, "Invalid Hotkey", "Enter a shortcut for each enabled action.");
         return;
     }
+    if (!updateHotkeys({{GlobalHotkeys::Mute, mute}, {GlobalHotkeys::AdminRestart, restart}})) return;
 
-    if (!parseAndNormalizeHotkey(adminRestartKeyText, "admin restart hotkey", true, &adminRestartHotkey_)) {
-        return;
-    }
+    currentHotkey_ = hotkeys_.shortcut(GlobalHotkeys::Mute);
+    adminRestartHotkey_ = hotkeys_.shortcut(GlobalHotkeys::AdminRestart);
+    settingsManager_.setHotkey(currentHotkey_);
     settingsManager_.setAdminRestartHotkeyEnabled(adminRestartEnabled);
-    settingsManager_.setAdminRestartHotkey(adminRestartEnabled ? adminRestartHotkey_ : QString());
+    settingsManager_.setAdminRestartHotkey(adminRestartHotkey_);
+    ui->hotkeyEdit->setText(currentHotkey_);
     ui->adminRestartHotkeyEdit->setText(adminRestartHotkey_);
 
     // Save other settings
     saveSettings();
-
-    registerHotkey();
 
     // Show success message
     QMessageBox::information(this, "Settings Saved", 
@@ -459,76 +428,25 @@ void MainWindow::applySettings() {
     Logger::log(QString("Hotkey set to %1").arg(currentHotkey_));
 }
 
-void MainWindow::registerHotkey() {
-    if (currentHotkey_.isEmpty()) {
-        Logger::log("Cannot register hotkey: sequence is empty");
-        return;
-    }
-
-    Logger::log("Registering hook-based hotkeys");
-    KeyboardHook::instance().setHotkey(currentHotkey_);
-    KeyboardHook::instance().clearVolumeHotkeys();
-
-    if (settingsManager_.getVolumeControlEnabled()) {
-        if (!volumeUpHotkey_.isEmpty()) {
-            KeyboardHook::instance().setVolumeUpHotkey(volumeUpHotkey_);
-        }
-        if (!volumeDownHotkey_.isEmpty()) {
-            KeyboardHook::instance().setVolumeDownHotkey(volumeDownHotkey_);
-        }
-    }
-
-    if (settingsManager_.getAdminRestartHotkeyEnabled() && !adminRestartHotkey_.isEmpty()) {
-        KeyboardHook::instance().setAdminRestartHotkey(adminRestartHotkey_);
-    } else {
-        KeyboardHook::instance().clearAdminRestartHotkey();
-    }
-
-    if (ensureKeyboardHookInstalled()) {
-        Logger::log(QString("Hook hotkeys registered successfully: %1").arg(currentHotkey_));
-    }
-}
-
-void MainWindow::unregisterHotkey() {
-    if (KeyboardHook::instance().isHookInstalled()) {
-        Logger::log("Uninstalling keyboard hook");
-        KeyboardHook::instance().uninstallHook();
-    }
-    unregisterVolumeHotkeys();
-    KeyboardHook::instance().clearAdminRestartHotkey();
-}
-
-bool MainWindow::parseAndNormalizeHotkey(const QString& input, const QString& settingName, bool allowEmpty, QString* normalizedHotkey) {
-    if (allowEmpty && input.trimmed().isEmpty()) {
-        normalizedHotkey->clear();
-        return true;
-    }
-
-    QString errorMessage;
-    const KeyboardHook::HotkeyData parsedHotkey = KeyboardHook::parseHotkey(input, &errorMessage);
-    if (!parsedHotkey.isValid) {
-        QMessageBox::warning(this,
-                             "Invalid Hotkey",
-                             QString("Invalid %1 format: %2\n\n%3")
-                                 .arg(settingName)
-                                 .arg(input)
-                                 .arg(errorMessage.isEmpty() ? "Use formats like Ctrl+F1, Alt+M, LAlt+M, or Win+F16." : errorMessage));
-        return false;
-    }
-
-    *normalizedHotkey = parsedHotkey.normalizedText;
-    return true;
-}
-
-bool MainWindow::ensureKeyboardHookInstalled() {
-    if (KeyboardHook::instance().installHook()) {
-        return true;
-    }
-
-    QMessageBox::warning(this,
-                         "Hotkeys Inactive",
-                         "Failed to install the keyboard hook. Hotkey settings were saved, but hotkeys are currently inactive.");
+bool MainWindow::updateHotkeys(const GlobalHotkeys::Bindings& changes) {
+    const QString error = hotkeys_.update(reinterpret_cast<HWND>(winId()), changes);
+    if (error.isEmpty()) return true;
+    QMessageBox::warning(this, "Hotkey Unavailable", error);
     return false;
+}
+
+bool MainWindow::nativeEvent(const QByteArray& type, void* message, qintptr* result) {
+    const auto action = hotkeys_.actionForMessage(*static_cast<const MSG*>(message));
+    if (!action) return QMainWindow::nativeEvent(type, message, result);
+
+    *result = 0;
+    switch (*action) {
+        case GlobalHotkeys::Mute: onHotkeyTriggered(); break;
+        case GlobalHotkeys::AdminRestart: onAdminRestartTriggered(); break;
+        case GlobalHotkeys::VolumeUp: onVolumeUpTriggered(); break;
+        case GlobalHotkeys::VolumeDown: onVolumeDownTriggered(); break;
+    }
+    return true;
 }
 
 QString MainWindow::getMainProcessName(DWORD pid) {
@@ -1296,15 +1214,13 @@ void MainWindow::showHotkeyInfo() {
         "<ul>"
         "<li><b>Ctrl</b> - Control key</li>"
         "<li><b>Alt</b> - Either Alt key</li>"
-        "<li><b>LAlt</b> or <b>LeftAlt</b> - Left Alt only</li>"
-        "<li><b>RAlt</b> or <b>RightAlt</b> - Right Alt only</li>"
         "<li><b>Shift</b> - Shift key</li>"
         "<li><b>Win</b> or <b>Meta</b> - Windows key (both formats work)</li>"
         "</ul>"
         
         "<h4>Supported Keys:</h4>"
         "<ul>"
-        "<li><b>Function Keys:</b> F1, F2, F3, ... F24</li>"
+        "<li><b>Function Keys:</b> F1-F11 and F13-F24</li>"
         "<li><b>Letters:</b> A, B, C, ... Z</li>"
         "<li><b>Numbers:</b> 0, 1, 2, ... 9</li>"
         "<li><b>Special Keys:</b> Space, Tab, Return, Escape, Backspace, Delete, Insert, Home, End, PageUp, PageDown</li>"
@@ -1315,7 +1231,6 @@ void MainWindow::showHotkeyInfo() {
         "<ul>"
         "<li><b>Single key:</b> F1, F16, A, Space</li>"
         "<li><b>One modifier:</b> Ctrl+F1, Alt+M, Shift+A, Win+F1</li>"
-        "<li><b>Side-specific Alt:</b> LAlt+M, RAlt+M</li>"
         "<li><b>Two modifiers:</b> Ctrl+Alt+F1, Shift+Win+A, Ctrl+Win+F2</li>"
         "<li><b>Three modifiers:</b> Ctrl+Alt+Shift+F1, Ctrl+Win+Alt+F2</li>"
         "<li><b>All modifiers:</b> Ctrl+Alt+Shift+Win+F1</li>"
@@ -1323,7 +1238,7 @@ void MainWindow::showHotkeyInfo() {
         
         "<h4>Tips:</h4>"
         "<ul>"
-        "<li>Hotkeys always use a low-level keyboard hook</li>"
+        "<li>Windows registers each shortcut globally. Include one non-modifier key.</li>"
         "<li>Admin restart hotkey will relaunch the app with UAC prompt</li>"
         "<li>Function keys (F13-F24) are rarely used and work well</li>"
         "<li>Avoid common system shortcuts (Ctrl+C, Alt+Tab, etc.)</li>"
@@ -1343,11 +1258,16 @@ void MainWindow::showHotkeyInfo() {
 
 void MainWindow::applyVolumeControlSettings() {
     Logger::log("=== Applying Volume Control Settings ===");
-    unregisterVolumeHotkeys();
-    
-    bool enabled = ui->volumeControlEnabledCheck->isChecked();
+    const bool enabled = ui->volumeControlEnabledCheck->isChecked();
+    const QString up = ui->volumeUpHotkeyEdit->text().trimmed();
+    const QString down = ui->volumeDownHotkeyEdit->text().trimmed();
+    if (!updateHotkeys({{GlobalHotkeys::VolumeUp, enabled ? up : QString()},
+                        {GlobalHotkeys::VolumeDown, enabled ? down : QString()}})) return;
+
+    volumeUpHotkey_ = enabled ? hotkeys_.shortcut(GlobalHotkeys::VolumeUp) : up;
+    volumeDownHotkey_ = enabled ? hotkeys_.shortcut(GlobalHotkeys::VolumeDown) : down;
     settingsManager_.setVolumeControlEnabled(enabled);
-    
+
     float stepPercent = ui->volumeStepSpinBox->value();
     settingsManager_.setVolumeStepPercent(stepPercent);
     
@@ -1362,27 +1282,12 @@ void MainWindow::applyVolumeControlSettings() {
     settingsManager_.setVolumeOSDCustomX(customX);
     settingsManager_.setVolumeOSDCustomY(customY);
     
-    const QString volumeUpKeyText = ui->volumeUpHotkeyEdit->text().trimmed();
-    if (!parseAndNormalizeHotkey(volumeUpKeyText, "volume up hotkey", true, &volumeUpHotkey_)) {
-        return;
-    }
-
-    const QString volumeDownKeyText = ui->volumeDownHotkeyEdit->text().trimmed();
-    if (!parseAndNormalizeHotkey(volumeDownKeyText, "volume down hotkey", true, &volumeDownHotkey_)) {
-        return;
-    }
-
     ui->volumeUpHotkeyEdit->setText(volumeUpHotkey_);
     ui->volumeDownHotkeyEdit->setText(volumeDownHotkey_);
     settingsManager_.setVolumeUpHotkey(volumeUpHotkey_);
     settingsManager_.setVolumeDownHotkey(volumeDownHotkey_);
     
     settingsManager_.save();
-    
-    // Register volume hotkeys if enabled
-    if (enabled && (!volumeUpHotkey_.isEmpty() || !volumeDownHotkey_.isEmpty())) {
-        registerVolumeHotkeys();
-    }
     
     QMessageBox::information(this, "Volume Control Settings Saved", 
         QString("Volume control settings saved successfully!\n\n"
@@ -1412,12 +1317,9 @@ void MainWindow::onVolumeControlEnabledChanged() {
         ui->tabWidget->setTabVisible(tabIndex, enabled);
     }
     
-    if (enabled) {
-        registerVolumeHotkeys();
-    } else {
-        unregisterVolumeHotkeys();
-    }
-    
+    updateHotkeys({{GlobalHotkeys::VolumeUp, enabled ? volumeUpHotkey_ : QString()},
+                   {GlobalHotkeys::VolumeDown, enabled ? volumeDownHotkey_ : QString()}});
+
     Logger::log(QString("Volume control enabled changed to: %1").arg(enabled ? "enabled" : "disabled"));
 }
 
@@ -1621,29 +1523,6 @@ void MainWindow::onAdminRestartTriggered() {
     QMessageBox::information(this, "Not Supported",
         "Admin restart is only supported on Windows.");
 #endif
-}
-
-void MainWindow::registerVolumeHotkeys() {
-    Logger::log("Registering hook-based volume hotkeys");
-    KeyboardHook::instance().clearVolumeHotkeys();
-
-    if (!volumeUpHotkey_.isEmpty()) {
-        KeyboardHook::instance().setVolumeUpHotkey(volumeUpHotkey_);
-    }
-    if (!volumeDownHotkey_.isEmpty()) {
-        KeyboardHook::instance().setVolumeDownHotkey(volumeDownHotkey_);
-    }
-
-    if (!volumeUpHotkey_.isEmpty() || !volumeDownHotkey_.isEmpty()) {
-        if (ensureKeyboardHookInstalled()) {
-            Logger::log("Volume hotkeys registered successfully");
-        }
-    }
-}
-
-void MainWindow::unregisterVolumeHotkeys() {
-    KeyboardHook::instance().clearVolumeHotkeys();
-    Logger::log("Volume hotkeys unregistered");
 }
 
 void MainWindow::positionVolumeOSD() {

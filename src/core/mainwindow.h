@@ -16,7 +16,7 @@
 #include "update_manager.h"
 #include "process_selection_dialog.h"
 #include "ui_mainwindow.h"
-#include "keyboard_hook.h"
+#include "global_hotkeys.h"
 #include <QDialog>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -38,6 +38,7 @@ public:
     ~MainWindow();
 
 protected:
+    bool nativeEvent(const QByteArray& type, void* message, qintptr* result) override;
     void closeEvent(QCloseEvent *event) override;
 
 private slots:
@@ -70,13 +71,9 @@ private slots:
     void onMouseClickDetected(int x, int y);
 
 private:
-    void registerHotkey();
-    void unregisterHotkey();
+    GlobalHotkeys hotkeys_;
+    bool updateHotkeys(const GlobalHotkeys::Bindings& changes);
     void onHotkeyTriggered();
-    void registerVolumeHotkeys();
-    void unregisterVolumeHotkeys();
-    bool parseAndNormalizeHotkey(const QString& input, const QString& settingName, bool allowEmpty, QString* normalizedHotkey);
-    bool ensureKeyboardHookInstalled();
     void positionVolumeOSD();
     void populateDeviceList();
     QString getMainProcessName(DWORD pid);
